@@ -1,7 +1,6 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState, type CSSProperties } from 'react';
 import { DeckCover, deckStyle, type Deck } from './DeckCard';
-import { createDrawBag, initialJourney, journeyReducer, MOTION } from './journeyState';
-import { previewCards } from './previewCards';
+import { createDrawBag, initialJourney, journeyReducer, MOTION, type PromptCard } from './journeyState';
 import JourneyTunnel from './JourneyTunnel';
 import './journey.css';
 import './journeyNight.css';
@@ -19,7 +18,7 @@ function useReducedMotion() {
   return reduced;
 }
 
-export default function Journey({ deck, origin, onReturn }: { deck: Deck; origin: DeckOrigin; onReturn: () => void }) {
+export default function Journey({ deck, cards, origin, onReturn }: { deck: Deck; cards: readonly PromptCard[]; origin: DeckOrigin; onReturn: () => void }) {
   const [state, dispatch] = useReducer(journeyReducer, initialJourney);
   const { phase, card } = state;
   const reducedMotion = useReducedMotion();
@@ -28,7 +27,7 @@ export default function Journey({ deck, origin, onReturn }: { deck: Deck; origin
   const drawRef = useRef<HTMLButtonElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const busyRef = useRef(false);
-  const [nextCard] = useState(() => createDrawBag(previewCards[deck.id === 'relationship' ? 'relationship' : 'self']));
+  const [nextCard] = useState(() => createDrawBag(cards));
   const [movement, setMovement] = useState<CSSProperties>({});
   const phrase = deck.id === 'relationship' ? '重新看见彼此' : '向未知再进一步';
   const entering = phase === 'ritual' || phase === 'tunnel';
