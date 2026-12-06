@@ -1,22 +1,34 @@
 export type PromptToken = { text: string; pinyin: string; part: number };
+export type PromptFrame = { text: string[]; composition: string; part: number };
 
-// These expressions appear in the card copy and should remain whole even on
-// browsers whose word segmenter splits them into smaller words.
-const fourCharacterExpressions = /一丝不挂|有所保留|接触面积|私密部位|面部肌肉|大腿内侧|说话方式|充分关注/gu;
+const han = /^\p{Script=Han}+$/u;
+const punctuation = /^\p{P}$/u;
+const typingSpeedupMs = 20;
+const minTypingDelayMs = 4;
+const wordSegmenter = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('zh-CN', { granularity: 'word' })
+  : null;
 
 export function tokenizePrompt(parts: string[], pinyin: Record<string, string>): PromptToken[] {
-  const Segmenter = (Intl as typeof Intl & { Segmenter?: new (locale: string, options: { granularity: 'word' }) => { segment(input: string): Iterable<{ segment: string }> } }).Segmenter;
-  const segmenter = Segmenter ? new Segmenter('zh-CN', { granularity: 'word' }) : null;
+  // A supplied phrase takes priority over the browser's word boundaries.
+  const phrases = Object.keys(pinyin)
+    .filter((word) => word.length >= (wordSegmenter ? 3 : 2) && han.test(word))
+    .sort((a, b) => b.length - a.length);
+  const phrasePattern = phrases.length ? new RegExp(phrases.join('|'), 'gu') : null;
+
   return parts.flatMap((part, index) => {
     const segments: string[] = [];
     const appendWords = (text: string) => {
-      const words = segmenter ? Array.from(segmenter.segment(text), ({ segment }) => segment) : Array.from(text);
-      // A punctuation mark must have its own token so its pause cannot be
-      // absorbed into a neighbouring space, quote, or other punctuation.
-      segments.push(...words.flatMap((word) => word.split(/(\p{P})/u).filter(Boolean)));
+      // Keep punctuation separate, even when several marks are adjacent.
+      for (const chunk of text.match(/\p{Script=Han}+|\p{P}|[^\p{Script=Han}\p{P}]+/gu) ?? []) {
+        if (!han.test(chunk)) segments.push(chunk);
+        else if (wordSegmenter) {
+          for (const { segment } of wordSegmenter.segment(chunk)) segments.push(segment);
+        } else segments.push(...Array.from(chunk));
+      }
     };
     let previousEnd = 0;
-    for (const match of part.matchAll(fourCharacterExpressions)) {
+    for (const match of phrasePattern ? part.matchAll(phrasePattern) : []) {
       appendWords(part.slice(previousEnd, match.index));
       segments.push(match[0]);
       previousEnd = match.index + match[0].length;
@@ -26,7 +38,7 @@ export function tokenizePrompt(parts: string[], pinyin: Record<string, string>):
       const characters = Array.from(text, (character) => pinyin[character]);
       return {
         text,
-        pinyin: /^[\u3400-\u9fff]+$/u.test(text)
+        pinyin: han.test(text)
           ? pinyin[text] || (characters.every(Boolean) ? characters.join('') : '')
           : '',
         part: index,
@@ -35,8 +47,24 @@ export function tokenizePrompt(parts: string[], pinyin: Record<string, string>):
   });
 }
 
-export function promptTokenDelay(token: PromptToken, tokenIndex: number, speed: number): number {
-  if (/^\p{P}$/u.test(token.text)) return 200;
-  // A small variation between words keeps the composition moving naturally.
-  return (token.pinyin ? 18 + (tokenIndex % 3) * 5 : 10) * speed;
+export function* promptTypingFrames(parts: string[], tokens: PromptToken[]) {
+  const committed = parts.map(() => '');
+  const keyDelays = [27, 32, 23, 29, 37];
+
+  for (const [tokenIndex, token] of tokens.entries()) {
+    for (let letter = 1; letter <= token.pinyin.length; letter += 1) {
+      const delay = letter === token.pinyin.length ? 50 : keyDelays[(tokenIndex + letter) % keyDelays.length];
+      yield {
+        frame: { text: [...committed], composition: token.pinyin.slice(0, letter), part: token.part },
+        delay: Math.max(minTypingDelayMs, delay - typingSpeedupMs),
+      };
+    }
+
+    committed[token.part] += token.text;
+    const delay = token.pinyin ? 22 + tokenIndex % 4 * 5 : 14;
+    yield {
+      frame: { text: [...committed], composition: '', part: token.part },
+      delay: punctuation.test(token.text) ? 300 : Math.max(minTypingDelayMs, delay - typingSpeedupMs),
+    };
+  }
 }
