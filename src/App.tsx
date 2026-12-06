@@ -4,11 +4,12 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
   type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import { orderDeckCards } from './relationshipOrder';
-import { promptTokenDelay, tokenizePrompt } from './promptTyping';
+import { promptTypingFrames, tokenizePrompt, type PromptFrame } from './promptTyping';
 import promptPinyin from './promptPinyin.json';
 import { selfCards } from './selfCards';
 
@@ -27,6 +28,46 @@ type Card = {
 type Screen = 'select' | 'use' | 'journey' | 'deck';
 
 type DeckLayoutPhase = 'showcase' | 'moving' | 'focused' | 'exiting';
+
+const carouselQuery = '(max-width: 1180px)';
+const compactDeckQuery = '(max-width: 1100px), (max-width: 1380px) and (max-aspect-ratio: 3/2), (max-width: 1380px) and (any-pointer: coarse), (max-height: 600px)';
+
+function useMediaQuery(query: string) {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const update = () => setMatches(media.matches);
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, [query]);
+  return matches;
+}
+
+function centerCarouselCard(container: HTMLElement, target: HTMLElement, behavior: ScrollBehavior) {
+  const offset = target.getBoundingClientRect().left - container.getBoundingClientRect().left;
+  container.scrollTo({ left: container.scrollLeft + offset - (container.clientWidth - target.offsetWidth) / 2, behavior });
+}
+
+function CarouselNavigation({ items, selectedId, onSelect }: {
+  items: Card[];
+  selectedId: string;
+  onSelect: (card: Card) => void;
+}) {
+  return (
+    <nav className="carousel-navigation" aria-label="卡组选择">
+      <span className="carousel-hint">左右滑动，选择你的卡组</span>
+      <div className="carousel-pages">
+        {items.map((item) => (
+          <button key={item.id} type="button" aria-label={`选择${item.name}`} aria-current={item.id === selectedId ? 'true' : undefined} onClick={() => onSelect(item)}>
+            <span />
+          </button>
+        ))}
+      </div>
+      <span className="carousel-count" aria-live="polite" aria-atomic="true">{items.findIndex((item) => item.id === selectedId) + 1} / {items.length}</span>
+    </nav>
+  );
+}
 
 const cards: Card[] = [
   {
@@ -127,76 +168,59 @@ function getDeckCards(card: Card) {
 function splitCardPrompt(text: string) {
   return text.split('\n');
 }
-function ProgressiveCardPrompt({
-  parts,
-  revealed = true,
-}: {
-  parts: string[];
-  revealed?: boolean;
-}) {
-  const [typing, setTyping] = useState<{ text: string[]; composition: string; part: number }>({ text: parts.map(() => ''), composition: '', part: 0 });
-  const promptKey = parts.join('\u0000');
+const compactCardEnterMs = 240;
+const compactCardExitMs = 140;
+
+function useProgressivePrompt(description: string, cardMotion: number, revealed: boolean, reducedMotion: boolean) {
+  const parts = splitCardPrompt(description);
+  const [current, setCurrent] = useState<{ cardMotion: number; description: string; frame: PromptFrame } | null>(null);
+  const [skippedCardMotion, setSkippedCardMotion] = useState<number | null>(null);
+  const skipped = skippedCardMotion === cardMotion;
 
   useEffect(() => {
-    const currentParts = promptKey.split('\u0000');
-    setTyping({ text: currentParts.map(() => ''), composition: '', part: 0 });
-    if (!revealed) return undefined;
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      setTyping({ text: currentParts, composition: '', part: 0 });
-      return undefined;
-    }
-
-    const tokens = tokenizePrompt(currentParts, promptPinyin);
-    const work = tokens.reduce((total, token, index) => total + (token.pinyin ? token.pinyin.length * 24 : 0) + promptTokenDelay(token, index, 1), 0);
-    const speed = Math.min(1, 7000 / Math.max(work, 1));
-    const committed = currentParts.map(() => '');
-    let tokenIndex = 0;
-    let letterIndex = 0;
-    let timer = 0;
+    if (!revealed || reducedMotion || skipped) return;
+    const parts = splitCardPrompt(description);
+    const frames = promptTypingFrames(parts, tokenizePrompt(parts, promptPinyin));
+    let timer: number;
     const advance = () => {
-      const token = tokens[tokenIndex];
-      if (!token) return;
-      if (token.pinyin && letterIndex < token.pinyin.length) {
-        letterIndex += 1;
-        setTyping({ text: [...committed], composition: token.pinyin.slice(0, letterIndex), part: token.part });
-        timer = window.setTimeout(advance, (21 + (letterIndex % 4) * 2) * speed);
-      } else {
-        committed[token.part] += token.text;
-        setTyping({ text: [...committed], composition: '', part: token.part });
-        const delay = promptTokenDelay(token, tokenIndex, speed);
-        tokenIndex += 1;
-        letterIndex = 0;
-        timer = window.setTimeout(advance, delay);
-      }
+      const next = frames.next();
+      if (next.done) return;
+      setCurrent({ cardMotion, description, frame: next.value.frame });
+      timer = window.setTimeout(advance, next.value.delay);
     };
-    timer = window.setTimeout(advance, 180);
+    // Let the new heading settle before the first key appears.
+    timer = window.setTimeout(advance, compactCardEnterMs);
     return () => window.clearTimeout(timer);
-  }, [promptKey, revealed]);
+  }, [cardMotion, description, revealed, reducedMotion, skipped]);
 
+  const typedFrame = current?.cardMotion === cardMotion && current.description === description ? current.frame : null;
+  const frame = reducedMotion || skipped
+    ? { text: parts, composition: '', part: 0 }
+    : typedFrame ?? { text: [], composition: '', part: 0 };
+  const canShowFull = revealed && !reducedMotion && !skipped
+    && !parts.every((part, index) => part === frame.text[index]);
+
+  function showFull() {
+    if (canShowFull) setSkippedCardMotion(cardMotion);
+  }
+
+  return { parts, frame, canShowFull, showFull };
+}
+
+function ProgressiveCardPrompt({ parts, frame }: { parts: string[]; frame: PromptFrame }) {
   return (
     <div className="deck-card-prompt-copy" role="group" aria-label={parts.join(' ')}>
-      <div className="deck-card-prompt-measure" aria-hidden="true">
-        {parts.map((part, index) => (
-          <p
-            key={`measure-${index}`}
-            className={index === 0 ? 'deck-card-prompt-lead' : 'deck-card-prompt-detail'}
-          >
-            {part}
+      {parts.map((part, index) => (
+        <div className="deck-prompt-paragraph" key={index} aria-hidden="true">
+          <p className="deck-card-prompt-measure">{part}</p>
+          <p className="deck-card-prompt-reveal">
+            {frame.text[index]}
+            {frame.part === index && frame.composition && (
+              <span className="deck-prompt-composition" lang="zh-Latn">{frame.composition}</span>
+            )}
           </p>
-        ))}
-      </div>
-
-        <div className="deck-card-prompt-reveal" aria-hidden="true">
-          {parts.map((_, partIndex) => (
-            <p
-              key={`reveal-${partIndex}`}
-              className={partIndex === 0 ? 'deck-card-prompt-lead' : 'deck-card-prompt-detail'}
-            >
-              {typing.text[partIndex]}
-              {typing.part === partIndex && typing.composition && <span className="deck-prompt-composition">{typing.composition}</span>}
-            </p>
-          ))}
         </div>
+      ))}
     </div>
   );
 }
@@ -523,6 +547,8 @@ function JourneyExit({ onComplete }: { onComplete: () => void }) {
 }
 
 function Deck({ card, onReturn }: { card: Card; onReturn: () => void }) {
+  const compactDeck = useMediaQuery(compactDeckQuery);
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
   const [journeyDeck] = useState(() => {
     const groupSource = relationshipCards.some((item) => item.id === card.id) ? relationshipCards : cards;
     const initialGroupIndex = Math.max(groupSource.findIndex((item) => item.id === card.id), 0);
@@ -536,26 +562,38 @@ function Deck({ card, onReturn }: { card: Card; onReturn: () => void }) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [stepIndex, setStepIndex] = useState(0);
   const [cardMotion, setCardMotion] = useState(0);
-  const [isMobileDrawing, setIsMobileDrawing] = useState(false);
   const [actionNote, setActionNote] = useState('');
   const [isEnding, setIsEnding] = useState(false);
   const [layoutPhase, setLayoutPhase] = useState<DeckLayoutPhase>(() => {
-    const shouldAnimate = window.matchMedia('(min-width: 721px)').matches
+    const shouldAnimate = !window.matchMedia(compactDeckQuery).matches
       && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     return shouldAnimate ? 'showcase' : 'focused';
   });
   const [isTransitioning, setIsTransitioning] = useState(() => (
-    window.matchMedia('(min-width: 721px)').matches
+    !window.matchMedia(compactDeckQuery).matches
       && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
   ));
   const transitionTimers = useRef<number[]>([]);
+  const readingAreaRef = useRef<HTMLDivElement>(null);
   const activeGroup = journeyDeck[stepIndex].group;
   const deckCards = journeyDeck.filter((item) => item.group.id === activeGroup.id).map((item) => item.card);
   const activeCard = deckCards[activeIndex];
   const isLastCard = stepIndex === journeyDeck.length - 1;
   const journeyProgress = ((stepIndex + 1) / journeyDeck.length) * 100;
-  const promptParts = splitCardPrompt(activeCard.description);
+  const progressLabel = `${String(stepIndex + 1).padStart(2, '0')} / ${String(journeyDeck.length).padStart(2, '0')}`;
+  const prompt = useProgressivePrompt(activeCard.description, cardMotion, layoutPhase === 'focused' && !isEnding, reducedMotion);
+
+  function revealPromptOnBackgroundClick(event: ReactMouseEvent<HTMLElement>) {
+    if (!prompt.canShowFull || event.defaultPrevented || !(event.target instanceof Element)) return;
+    if (event.target.closest('button, a, input, select, textarea, [role="progressbar"], .contact-panel')) return;
+    if (window.getSelection()?.isCollapsed === false) return;
+    prompt.showFull();
+  }
+
+  useLayoutEffect(() => {
+    if (compactDeck && readingAreaRef.current) readingAreaRef.current.scrollTop = 0;
+  }, [cardMotion, compactDeck]);
 
   function finishJourney() {
     if (isEnding) return;
@@ -570,7 +608,7 @@ function Deck({ card, onReturn }: { card: Card; onReturn: () => void }) {
   }, []);
 
   useEffect(() => {
-    const shouldAnimate = window.matchMedia('(min-width: 721px)').matches
+    const shouldAnimate = !window.matchMedia(compactDeckQuery).matches
       && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     if (!shouldAnimate) {
@@ -595,24 +633,16 @@ function Deck({ card, onReturn }: { card: Card; onReturn: () => void }) {
   function showCard(nextIndex: number, note: string, nextStepIndex = stepIndex) {
     if (isTransitioning || isEnding) return;
 
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const shouldAnimate = window.matchMedia('(min-width: 721px)').matches && !reducedMotion;
-
-    if (!shouldAnimate) {
+    function revealCard() {
       setActiveIndex(nextIndex);
       setStepIndex(nextStepIndex);
       setCardMotion((value) => value + 1);
       setActionNote(note);
+    }
+
+    if (reducedMotion) {
+      revealCard();
       setLayoutPhase('focused');
-      if (!reducedMotion) {
-        setIsMobileDrawing(true);
-        setIsTransitioning(true);
-        const drawTimer = window.setTimeout(() => {
-          setIsMobileDrawing(false);
-          setIsTransitioning(false);
-        }, 1400);
-        transitionTimers.current.push(drawTimer);
-      }
       return;
     }
 
@@ -620,11 +650,18 @@ function Deck({ card, onReturn }: { card: Card; onReturn: () => void }) {
     setActionNote('');
     setLayoutPhase('exiting');
 
+    if (compactDeck) {
+      const swapTimer = window.setTimeout(() => {
+        revealCard();
+        setLayoutPhase('focused');
+        setIsTransitioning(false);
+      }, compactCardExitMs);
+      transitionTimers.current.push(swapTimer);
+      return;
+    }
+
     const swapTimer = window.setTimeout(() => {
-      setActiveIndex(nextIndex);
-      setStepIndex(nextStepIndex);
-      setCardMotion((value) => value + 1);
-      setActionNote(note);
+      revealCard();
       setLayoutPhase('showcase');
 
       const moveTimer = window.setTimeout(() => setLayoutPhase('moving'), 1420);
@@ -667,10 +704,34 @@ function Deck({ card, onReturn }: { card: Card; onReturn: () => void }) {
     showCard(nextStep.cardIndex, '已进入下一张牌', stepIndex + 1);
   }
 
+  const progressBar = (
+    <div className="deck-progress" role="progressbar" aria-label="卡牌旅程进度"
+      aria-valuemin={1} aria-valuemax={journeyDeck.length} aria-valuenow={stepIndex + 1}>
+      <span className="deck-progress-fill" style={{ '--deck-progress': `${journeyProgress}%` } as CSSProperties} />
+    </div>
+  );
+  const nextButton = (
+    <button className="deck-next-button" type="button" onClick={nextCard} disabled={isTransitioning || isEnding}>
+      {isLastCard ? '结束这次旅程' : '下一步'} {!compactDeck && <span aria-hidden="true">→</span>}
+    </button>
+  );
+  const exchangeButton = (
+    <button className="deck-exchange-button" type="button" onClick={exchangeCard}
+      disabled={isTransitioning || isEnding || Boolean(activeCard.fixedAtEnd)}>
+      {!compactDeck && <span aria-hidden="true">↻</span>} 换一张牌
+    </button>
+  );
+  const skipButton = !isLastCard && !activeCard.fixedAtEnd && (
+    <button className="deck-skip-button" type="button" onClick={skipCard} disabled={isTransitioning || isEnding}>
+      {compactDeck ? '跳过' : '跳过这张牌'}
+    </button>
+  );
+
   return (
     <main
-      className={`deck-page deck-layout-${layoutPhase} ${isEnding ? 'is-ending' : ''}`}
-      style={cardStyle(activeGroup)}
+      className={`deck-page deck-layout-${layoutPhase}${compactDeck ? ' deck-compact' : ''}${isEnding ? ' is-ending' : ''}`}
+      style={{ ...cardStyle(activeGroup), '--deck-reader-enter': `${compactCardEnterMs}ms`, '--deck-reader-exit': `${compactCardExitMs}ms` } as CSSProperties}
+      onClick={revealPromptOnBackgroundClick}
     >
       <div className="deck-atmosphere" aria-hidden="true">
         <span className="deck-ambient-glow" />
@@ -684,11 +745,9 @@ function Deck({ card, onReturn }: { card: Card; onReturn: () => void }) {
           <span className="brand-dot" aria-hidden="true" />
           <span>ARCANA</span>
         </div>
-        <span className="brand-mark">今日旅程</span>
+        {!compactDeck && <span className="brand-mark">今日旅程</span>}
         <div className="topbar-meta">
-          <span className="step-label">
-            {String(stepIndex + 1).padStart(2, '0')} / {String(journeyDeck.length).padStart(2, '0')}
-          </span>
+          {!compactDeck && <span className="step-label">{progressLabel}</span>}
           <ContactControl />
         </div>
       </header>
@@ -698,95 +757,84 @@ function Deck({ card, onReturn }: { card: Card; onReturn: () => void }) {
         aria-label={`${activeGroup.name}卡组，当前卡牌为${activeCard.name}`}
         aria-busy={isTransitioning}
       >
-        <div className="deck-card-slot">
-          <article className={`deck-reading-card ${isMobileDrawing ? 'is-mobile-drawing' : ''}`} key={cardMotion} style={deckCardStyle(activeCard, activeGroup)}>
-            <div className="deck-reading-inner">
-              <div className="card-kicker">
-                <span>{activeCard.index}</span>
-                <span>{activeCard.subtitle}</span>
+        <div
+          className="deck-card-slot"
+          ref={readingAreaRef}
+          tabIndex={compactDeck ? 0 : undefined}
+          role={compactDeck ? 'region' : undefined}
+          aria-label={compactDeck ? '卡牌阅读区' : undefined}
+          onKeyDown={(event) => {
+            if (event.target === event.currentTarget && event.key === 'Enter' && prompt.canShowFull) {
+              event.preventDefault();
+              prompt.showFull();
+            }
+          }}
+        >
+          <article className="deck-reading-card" key={cardMotion} style={deckCardStyle(activeCard, activeGroup)}>
+            {compactDeck ? (
+              <div className="deck-reading-inner">
+                <header className="deck-reading-heading">
+                  <h1>{activeGroup.name}</h1>
+                </header>
+                <div className="deck-card-prompt">
+                  <ProgressiveCardPrompt {...prompt} />
+                </div>
               </div>
-              <CardArtwork card={activeCard} />
-              <div className="deck-card-prompt">
-                <ProgressiveCardPrompt parts={promptParts} revealed={!isMobileDrawing} />
+            ) : (
+              <div className="deck-reading-inner">
+                <div className="card-kicker">
+                  <span>{activeCard.index}</span>
+                  <span>{activeCard.subtitle}</span>
+                </div>
+                <CardArtwork card={activeCard} />
+                <div className="active-card-copy"><h1>{activeCard.name}</h1></div>
               </div>
-              <div className="active-card-copy">
-                <h1>{activeCard.name}</h1>
-              </div>
-            </div>
-            <div className="deck-reading-inner deck-reading-cover" aria-hidden="true">
-              <div className="card-kicker">
-                <span>{activeCard.index}</span>
-                <span>{activeCard.subtitle}</span>
-              </div>
-              <CardArtwork card={activeCard} />
-              <div className="active-card-copy"><h1>{activeCard.name}</h1></div>
-            </div>
+            )}
           </article>
         </div>
 
         <aside className="deck-actions">
-          <div className="deck-guidance">
-            <span className="eyebrow">{activeGroup.name} · CARD DECK</span>
-            <div className="deck-guidance-copy">
-              <ProgressiveCardPrompt
-                key={`guidance-${cardMotion}`}
-                parts={promptParts}
-                revealed={layoutPhase === 'focused'}
-              />
-            </div>
-          </div>
-
-          <button
-            className="deck-exchange-button"
-            type="button"
-            onClick={exchangeCard}
-            disabled={isTransitioning || isEnding || Boolean(activeCard.fixedAtEnd)}
-          >
-            <span aria-hidden="true">↻</span> 换一张牌
-          </button>
-
-          <div
-            className="deck-progress"
-            role="progressbar"
-            aria-label="卡牌旅程进度"
-            aria-valuemin={1}
-            aria-valuemax={journeyDeck.length}
-            aria-valuenow={stepIndex + 1}
-          >
-            <span
-              className="deck-progress-fill"
-              style={{ '--deck-progress': `${journeyProgress}%` } as CSSProperties}
-            />
-          </div>
-
-          <div className="deck-forward-actions">
-            <button
-              className="deck-next-button"
-              type="button"
-              onClick={nextCard}
-              disabled={isTransitioning || isEnding}
-            >
-              {isLastCard ? '结束这次旅程' : '下一步'} <span aria-hidden="true">→</span>
-            </button>
-            {!isLastCard && !activeCard.fixedAtEnd && (
-              <button
-                className="deck-skip-button"
-                type="button"
-                onClick={skipCard}
-                disabled={isTransitioning || isEnding}
-              >
-                跳过这张牌
-              </button>
-            )}
-          </div>
-
-          <p className="deck-action-note" aria-live="polite">{actionNote || '\u00a0'}</p>
+          {compactDeck ? (
+            <>
+              <div className="deck-controls-meta">
+                <span aria-hidden="true">{progressLabel}</span>
+                <p className="deck-action-note" role="status">{actionNote}</p>
+              </div>
+              {progressBar}
+              {nextButton}
+              {exchangeButton}
+              {!isLastCard && (
+                <div className="deck-reading-footer">
+                  {skipButton}
+                  <button className="deck-inline-finish" type="button" onClick={finishJourney} disabled={isEnding || isTransitioning}>
+                    结束旅程
+                  </button>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="deck-guidance">
+                <span className="eyebrow">{activeGroup.name} · CARD DECK</span>
+                <div className="deck-guidance-copy">
+                  <ProgressiveCardPrompt {...prompt} />
+                </div>
+              </div>
+              {exchangeButton}
+              {progressBar}
+              <div className="deck-forward-actions">
+                {nextButton}
+                {skipButton}
+              </div>
+              <p className="deck-action-note" aria-live="polite">{actionNote || '\u00a0'}</p>
+            </>
+          )}
         </aside>
       </section>
 
-      <footer className="deck-footer">
+      {!compactDeck && <footer className="deck-footer">
         <button type="button" onClick={finishJourney}>结束这次旅程</button>
-      </footer>
+      </footer>}
 
       {isEnding && <JourneyExit onComplete={onReturn} />}
     </main>
@@ -794,6 +842,7 @@ function Deck({ card, onReturn }: { card: Card; onReturn: () => void }) {
 }
 
 function AppContent() {
+  const carouselLayout = useMediaQuery(carouselQuery);
   const [selectedId, setSelectedId] = useState(cards[0].id);
   const [selectedBySection, setSelectedBySection] = useState({ self: cards[0].id, relationship: relationshipCards[0].id });
   const [activeSection, setActiveSection] = useState<'self' | 'relationship'>(() =>
@@ -820,13 +869,19 @@ function AppContent() {
   const directoryCloseRef = useRef<HTMLButtonElement | null>(null);
 
   const selectedCard = allCards.find((card) => card.id === selectedId) ?? cards[0];
-  const selectedSelfCard = cards.find((card) => card.id === selectedBySection.self) ?? cards[0];
+  const selfJourneyStart = cards[0];
   const selectedRelationshipCard = relationshipCards.find((card) => card.id === selectedBySection.relationship) ?? relationshipCards[0];
 
   function selectCard(card: Card, section: 'self' | 'relationship') {
     if (carouselScrollRef.current) {
       window.clearTimeout(carouselScrollRef.current.timer);
       carouselScrollRef.current = null;
+    }
+    const container = section === 'self' ? selfGridRef.current : relationshipGridRef.current;
+    const sectionCards = section === 'self' ? cards : relationshipCards;
+    const target = container?.querySelectorAll<HTMLElement>('.choice-card')[sectionCards.findIndex((item) => item.id === card.id)];
+    if (carouselLayout && container && target) {
+      centerCarouselCard(container, target, window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth');
     }
     if (section === 'self' && card.id === 'new-moon') {
       hideRecommendationTip();
@@ -844,7 +899,7 @@ function AppContent() {
   }
 
   function syncCarouselSelection(container: HTMLElement, section: 'self' | 'relationship', sectionCards: Card[]) {
-    if (restoringCarouselsRef.current || !window.matchMedia('(max-width: 720px)').matches) return;
+    if (restoringCarouselsRef.current || !carouselLayout) return;
     const center = container.getBoundingClientRect().left + container.clientWidth / 2;
     const children = Array.from(container.querySelectorAll<HTMLElement>('.choice-card'));
     const closest = children.reduce((best, child, index) => {
@@ -910,7 +965,7 @@ function AppContent() {
   }, [directoryOpen]);
 
   useEffect(() => {
-    const mobile = window.matchMedia('(max-width: 720px)');
+    const mobile = window.matchMedia(carouselQuery);
     const closeOnMobile = () => { if (mobile.matches) setDirectoryOpen(false); };
     mobile.addEventListener('change', closeOnMobile);
     return () => mobile.removeEventListener('change', closeOnMobile);
@@ -927,6 +982,8 @@ function AppContent() {
   }
 
   function handlePanelTouchStart(event: ReactTouchEvent<HTMLDivElement>) {
+    touchStartRef.current = null;
+    if (event.touches.length !== 1) return;
     const touch = event.touches[0];
     const panel = event.currentTarget.querySelector<HTMLElement>(`#${activeSection}`);
     if (!touch || !panel) return;
@@ -937,7 +994,7 @@ function AppContent() {
     const start = touchStartRef.current;
     const touch = event.changedTouches[0];
     touchStartRef.current = null;
-    if (!start || !touch) return;
+    if (!start || !touch || event.touches.length > 0) return;
     const dx = touch.clientX - start.x;
     const dy = touch.clientY - start.y;
     if (Math.abs(dy) < 55 || Math.abs(dy) < Math.abs(dx) * 1.35) return;
@@ -963,22 +1020,24 @@ function AppContent() {
   }, [screen]);
 
   useLayoutEffect(() => {
-    if (screen !== 'select' || !window.matchMedia('(max-width: 720px)').matches) return;
-    restoringCarouselsRef.current = true;
-    for (const [container, sectionCards, selected] of [
-      [selfGridRef.current, cards, selectedBySection.self],
-      [relationshipGridRef.current, relationshipCards, selectedBySection.relationship],
-    ] as const) {
-      const index = sectionCards.findIndex((card) => card.id === selected);
-      const target = container?.querySelectorAll<HTMLElement>('.choice-card')[index];
-      if (container && target) {
-        const offset = target.getBoundingClientRect().left - container.getBoundingClientRect().left;
-        container.scrollTo({ left: container.scrollLeft + offset - 2, behavior: 'instant' });
+    if (screen !== 'select' || !carouselLayout) return;
+    let timer = 0;
+    const restoreSelection = () => {
+      restoringCarouselsRef.current = true;
+      window.clearTimeout(timer);
+      for (const container of [selfGridRef.current, relationshipGridRef.current]) {
+        const target = container?.querySelector<HTMLElement>('.choice-card[aria-pressed="true"]');
+        if (container && target) centerCarouselCard(container, target, 'instant');
       }
+      timer = window.setTimeout(() => { restoringCarouselsRef.current = false; }, 200);
+    };
+    const observer = new ResizeObserver(restoreSelection);
+    for (const container of [selfGridRef.current, relationshipGridRef.current]) {
+      if (container) observer.observe(container);
     }
-    const timer = window.setTimeout(() => { restoringCarouselsRef.current = false; }, 200);
-    return () => { window.clearTimeout(timer); restoringCarouselsRef.current = false; };
-  }, [screen]);
+    restoreSelection();
+    return () => { observer.disconnect(); window.clearTimeout(timer); restoringCarouselsRef.current = false; };
+  }, [screen, carouselLayout]);
 
   useEffect(() => {
     return () => {
@@ -1168,7 +1227,7 @@ function AppContent() {
         </div>
       </header>
 
-      <div className="exploration-viewport" inert={directoryOpen} onWheel={handlePanelWheel} onTouchStart={handlePanelTouchStart} onTouchEnd={handlePanelTouchEnd}>
+      <div className="exploration-viewport" inert={directoryOpen} onWheel={handlePanelWheel} onTouchStart={handlePanelTouchStart} onTouchEnd={handlePanelTouchEnd} onTouchCancel={() => { touchStartRef.current = null; }}>
       <div className="exploration-track">
       <section className="exploration-section" id="self" aria-labelledby="self-title" inert={activeSection !== 'self'} aria-hidden={activeSection !== 'self'}>
       <section className="selection-intro">
@@ -1254,15 +1313,14 @@ function AppContent() {
         })}
       </section>
 
+      <CarouselNavigation items={cards} selectedId={selectedBySection.self} onSelect={(card) => selectCard(card, 'self')} />
       <a className="section-next" href="#relationship" onClick={(event) => { event.preventDefault(); navigateSection('relationship'); }}>关系探索<span aria-hidden="true">↓</span></a>
 
       <footer className="selection-footer">
         <div className="selected-summary">
-          <span>当前选择</span>
-          <strong>{selectedSelfCard.name}</strong>
-          <span className="summary-description">{selectedSelfCard.description}</span>
+          <span>我们将从<strong>{selfJourneyStart.name}</strong>开始</span>
         </div>
-        <button className="primary-button" type="button" onClick={() => openCard(selectedSelfCard)}>
+        <button className="primary-button" type="button" onClick={() => openCard(selfJourneyStart)}>
           进入卡牌 <span aria-hidden="true">→</span>
         </button>
       </footer>
@@ -1293,6 +1351,7 @@ function AppContent() {
             </button>
           ))}
         </section>
+        <CarouselNavigation items={relationshipCards} selectedId={selectedBySection.relationship} onSelect={(card) => selectCard(card, 'relationship')} />
         <footer className="selection-footer">
           <div className="selected-summary"><span>当前选择</span><strong>{selectedRelationshipCard.name}</strong><span className="summary-description">{selectedRelationshipCard.description}</span></div>
           <button className="primary-button" type="button" onClick={() => openCard(selectedRelationshipCard)}>进入卡牌 <span aria-hidden="true">→</span></button>

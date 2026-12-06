@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { promptTokenDelay, tokenizePrompt } from '../src/promptTyping.ts';
-
-const pinyin = { 一: 'yi', 丝: 'si', 不: 'bu', 挂: 'gua', 有: 'you', 所: 'suo', 保: 'bao', 留: 'liu' };
+import { promptTypingFrames, tokenizePrompt } from '../src/promptTyping.ts';
+import pinyin from '../src/promptPinyin.json' with { type: 'json' };
+import { selfCards } from '../src/selfCards.ts';
 
 test('four-character expressions are committed together without losing surrounding text', () => {
   const parts = ['如果你已经一丝不挂，慢慢呼吸。', '不要有所保留！'];
@@ -13,9 +13,33 @@ test('four-character expressions are committed together without losing surroundi
   assert.equal(tokens.find((token) => token.text === '有所保留')?.pinyin, 'yousuobaoliu');
 });
 
-test('punctuation pauses for 200ms even when the typing speed changes', () => {
-  const tokens = tokenizePrompt(['好，“继续”！'], pinyin);
-  const punctuation = tokens.filter((token) => /^\p{P}$/u.test(token.text));
-  assert.deepEqual(punctuation.map((token) => token.text), ['，', '“', '”', '！']);
-  for (const token of punctuation) assert.equal(promptTokenDelay(token, 0, 0.25), 200);
+test('each punctuation mark pauses for 300ms, even next to another mark or a paragraph break', () => {
+  const parts = ['好，“继续”！', '再来。'];
+  const frames = [...promptTypingFrames(parts, tokenizePrompt(parts, pinyin))];
+  assert.deepEqual(frames.filter(({ delay }) => delay === 300).map(({ frame }) => (
+    Array.from(frame.text[frame.part]).at(-1)
+  )), ['，', '“', '”', '！', '。']);
+  assert.deepEqual(frames.at(-1).frame.text, parts);
+});
+
+test('the reading prompt previews individual pinyin keys, then commits the entire phrase at once', () => {
+  const parts = ['有没有角色扮演？'];
+  const frames = [...promptTypingFrames(parts, tokenizePrompt(parts, pinyin))];
+  const compositions = frames.filter(({ frame }) => frame.composition).map(({ frame }) => frame.composition);
+  assert.deepEqual(compositions.slice(0, 4), ['y', 'yo', 'you', 'youm']);
+  assert.equal(compositions.at(-1), 'juesebanyan');
+  assert.deepEqual(frames.filter(({ frame }) => !frame.composition).map(({ frame }) => frame.text[0]), [
+    '有没有', '有没有角色扮演', '有没有角色扮演？',
+  ]);
+});
+
+test('all authored self-exploration prompts can be fully typed in pinyin', () => {
+  const prompts = selfCards.map(({ text }) => text);
+  for (const prompt of prompts) {
+    const parts = prompt.split('\n');
+    const tokens = tokenizePrompt(parts, pinyin);
+    const missing = tokens.filter(({ text, pinyin }) => /\p{Script=Han}/u.test(text) && !pinyin);
+    assert.deepEqual(missing, []);
+    assert.deepEqual([...promptTypingFrames(parts, tokens)].at(-1).frame.text, parts);
+  }
 });
